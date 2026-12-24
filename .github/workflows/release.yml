@@ -1,0 +1,70 @@
+# Every push to main builds and releases a new version.
+#
+# Version = the last v* tag with its patch number bumped. Put [minor] or
+# [major] in the commit message to bump those instead, or [skip release] to
+# not release. If the pushed commit is already tagged (e.g. you tagged it by
+# hand), that tag is used as is.
+#
+# The BigWigs packager replaces @project-version@ in the TOC, zips the addon
+# (minus what .pkgmeta ignores), attaches it to a GitHub release, and uploads
+# it to CurseForge when the CF_API_KEY secret is set and the TOC has an
+# X-Curse-Project-ID line.
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "art/**"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version part to bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    if: ${{ !contains(github.event.head_commit.message, '[skip release]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tag the next version
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          BUMP_INPUT: ${{ github.event.inputs.bump }}
+        run: |
+          if git describe --exact-match --tags --match 'v*' HEAD >/dev/null 2>&1; then
+            echo "HEAD is already tagged $(git describe --exact-match --tags --match 'v*' HEAD)"
+            exit 0
+          fi
+          last=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo v0.0.0)
+          IFS=. read -r major minor patch <<< "${last#v}"
+          bump="${BUMP_INPUT:-patch}"
+          case "$COMMIT_MSG" in *"[major]"*) bump=major ;; *"[minor]"*) bump=minor ;; esac
+          case "$bump" in
+            major) major=$((major + 1)); minor=0; patch=0 ;;
+            minor) minor=$((minor + 1)); patch=0 ;;
+            *)     patch=$((patch + 1)) ;;
+          esac
+          next="v$major.$minor.$patch"
+          echo "Releasing $next (previous $last)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$next" -m "Release $next"
+          git push origin "$next"
+
+      - name: Package and upload
+        uses: BigWigsMods/packager@v2
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+          GITHUB_OAUTH: ${{ secrets.GITHUB_TOKEN }}

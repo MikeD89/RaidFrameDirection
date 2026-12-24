@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: RaidFrameDirection
+## Notes: Choose which way Blizzard's raid and party frames grow: left to right or right to left, top to bottom or bottom to top.
+## Author: Mike D
+## Version: @project-version@
+## IconTexture: Interface\AddOns\RaidFrameDirection\icon
+## SavedVariables: RaidFrameDirectionDB
+
+RaidFrameDirection.lua
