@@ -2,19 +2,24 @@
 #
 # Version = the last v* tag with its patch number bumped. Put [minor] or
 # [major] in the commit message to bump those instead, or [skip release] to
-# not release. If the pushed commit is already tagged (e.g. you tagged it by
-# hand), that tag is used as is.
+# not release. Pushing a v* tag yourself releases that tag instead.
 #
 # The BigWigs packager replaces @project-version@ in the TOC, zips the addon
 # (minus what .pkgmeta ignores), attaches it to a GitHub release, and uploads
 # it to CurseForge when the CF_API_KEY secret is set and the TOC has an
 # X-Curse-Project-ID line.
+#
+# Why the packager is run as a script: on a branch push whose commit is
+# tagged, the packager action exits ("found future tag") and waits for the
+# tag's own build. A tag pushed with GITHUB_TOKEN never starts a build, so we
+# run release.sh ourselves and tell it this is that tag's build.
 
 name: Release
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
     paths-ignore:
       - "**.md"
       - "art/**"
@@ -38,13 +43,20 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Tag the next version
+      - name: Choose the version tag
+        id: tag
         env:
           COMMIT_MSG: ${{ github.event.head_commit.message }}
           BUMP_INPUT: ${{ github.event.inputs.bump }}
         run: |
-          if git describe --exact-match --tags --match 'v*' HEAD >/dev/null 2>&1; then
-            echo "HEAD is already tagged $(git describe --exact-match --tags --match 'v*' HEAD)"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if existing=$(git describe --exact-match --tags --match 'v*' HEAD 2>/dev/null); then
+            # Tagged by hand: the tag push runs its own build.
+            echo "HEAD is already tagged $existing; its tag build releases it."
+            echo "tag=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           last=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo v0.0.0)
@@ -62,9 +74,14 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$next" -m "Release $next"
           git push origin "$next"
+          echo "tag=$next" >> "$GITHUB_OUTPUT"
 
       - name: Package and upload
-        uses: BigWigsMods/packager@v2
+        if: ${{ steps.tag.outputs.tag != '' }}
         env:
           CF_API_KEY: ${{ secrets.CF_API_KEY }}
           GITHUB_OAUTH: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/BigWigsMods/packager/v2/release.sh -o "$RUNNER_TEMP/release.sh"
+          GITHUB_REF="refs/tags/$TAG" GITHUB_REF_NAME="$TAG" bash "$RUNNER_TEMP/release.sh"
