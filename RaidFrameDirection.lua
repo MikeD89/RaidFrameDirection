@@ -15,7 +15,7 @@
 -- combat ends.
 
 local ADDON = ...
-local DEFAULTS = { horizontal = "LTR", vertical = "TTB" }
+local DEFAULTS = { horizontal = "LTR", vertical = "TTB", holdInCombat = true }
 
 local HSWAP = {
     LEFT = "RIGHT", RIGHT = "LEFT",
@@ -196,9 +196,18 @@ local function ProcessTopLevel(frame, parent, wantH, wantV)
         end
     end
     if not st.hasBase then
-        if not ReadLocal(frame, parent) then return end
-        local dx, dy = ComputeBase(frame, parent)
-        if not dx then return end
+        local n = ReadLocal(frame, parent)
+        if not n then return end
+        local dx, dy
+        if n == 1 and scratch[1] == "TOPLEFT" and scratch[2] == parent and scratch[3] == "TOPLEFT" then
+            -- Blizzard's usual case: read the offset from the anchor itself.
+            -- (Querying GetLeft/GetTop forces a layout recalculation per frame,
+            -- which caused a visible hitch on every roster change.)
+            dx, dy = scratch[4], -scratch[5]
+        else
+            dx, dy = ComputeBase(frame, parent)
+            if not dx then return end
+        end
         st.dx, st.dy, st.hasBase = dx, dy, true
     end
 
@@ -295,27 +304,52 @@ local function Schedule()
     Apply()
 end
 
--- Anything flagged by the SetPoint hooks is fixed in OnUpdate, which still
--- runs before the frame is rendered.
+-- Anything flagged by the hooks is fixed in OnUpdate, which still runs before
+-- the frame is rendered. The same OnUpdate keeps a once-a-second safety check
+-- (plain counter, no C_Timer, so it creates no garbage).
 local driver = CreateFrame("Frame")
-driver:SetScript("OnUpdate", function()
+local elapsedAcc = 0
+local started = false
+driver:SetScript("OnUpdate", function(_, elapsed)
     if dirty then
         dirty = false
         Apply()
     end
+    if not started then return end
+    elapsedAcc = elapsedAcc + elapsed
+    if elapsedAcc < 1 then return end
+    elapsedAcc = 0
+    Apply()
+    if debugMode then
+        if flipCount > 0 then
+            print(string.format("|cff33ff99RaidFrameDirection|r debug: %d frame flips in the last second", flipCount))
+        end
+        if UpdateAddOnMemoryUsage and GetAddOnMemoryUsage then
+            UpdateAddOnMemoryUsage()
+            print(string.format("|cff33ff99RaidFrameDirection|r debug: %.0f KB", GetAddOnMemoryUsage(ADDON)))
+        end
+    end
+    flipCount = 0
 end)
 
 local function InstallHooks()
+    -- Outermost layout calls: fix synchronously once Blizzard has finished.
     for _, fname in ipairs({
         "CompactRaidFrameContainer_LayoutFrames",
         "CompactRaidFrameContainer_TryUpdate",
-        "CompactRaidGroup_UpdateLayout",
-        "CompactRaidGroup_UpdateUnits",
         "CompactPartyFrame_UpdateLayout",
         "CompactPartyFrame_RefreshMembers",
-        "FlowContainer_DoLayout",
     }) do
         if type(_G[fname]) == "function" then hooksecurefunc(fname, Schedule) end
+    end
+    -- Inner steps run many times per layout: only flag them, so we do one
+    -- pass (in OnUpdate, before the next draw) instead of one per step.
+    for _, fname in ipairs({
+        "CompactRaidGroup_UpdateLayout",
+        "CompactRaidGroup_UpdateUnits",
+        "FlowContainer_DoLayout",
+    }) do
+        if type(_G[fname]) == "function" then hooksecurefunc(fname, function() dirty = true end) end
     end
     for _, pair in ipairs({
         { CompactRaidFrameContainer, "LayoutFrames" },
@@ -346,21 +380,42 @@ local function InstallHooks()
             hooksecurefunc(c, "SetHeight", MarkDirty)
         end
     end
-    -- Safety net for anything still missed. Allocation-free, so it is cheap.
-    C_Timer.NewTicker(0.2, Apply)
-    -- /rfd debug: report how often frames had to be flipped.
-    C_Timer.NewTicker(1, function()
-        if debugMode then
-            if flipCount > 0 then
-                print(string.format("|cff33ff99RaidFrameDirection|r debug: %d frame flips in the last second", flipCount))
-            end
-            if UpdateAddOnMemoryUsage and GetAddOnMemoryUsage then
-                UpdateAddOnMemoryUsage()
-                print(string.format("|cff33ff99RaidFrameDirection|r debug: %.0f KB", GetAddOnMemoryUsage(ADDON)))
-            end
+    -- Start the once-a-second safety check (see the driver's OnUpdate).
+    started = true
+end
+
+---------------------------------------------------------------------------
+-- Combat hold
+---------------------------------------------------------------------------
+-- Blizzard's raid container re-lays out every frame on these events, and in
+-- combat its secure code may do so while addons may not move the frames back,
+-- so the layout would snap to Blizzard's default until combat ends. While in
+-- combat we unregister them from the container (a plain C call: it does not
+-- touch Blizzard's Lua tables, so no taint) and register them again after.
+-- Unit frames keep updating health and names; only re-sorting and frames for
+-- people who join mid-fight wait until a roster update after combat.
+local HOLD_EVENTS = { "GROUP_ROSTER_UPDATE", "UNIT_PET", "LFG_UPDATE" }
+local held = {}
+
+local function HoldLayout()
+    local c = CompactRaidFrameContainer
+    if not c or not db.holdInCombat then return end
+    local wantH, wantV = WantFlips()
+    if not wantH and not wantV then return end
+    for _, e in ipairs(HOLD_EVENTS) do
+        if c:IsEventRegistered(e) and pcall(c.UnregisterEvent, c, e) then
+            held[e] = true
         end
-        flipCount = 0
-    end)
+    end
+end
+
+local function ReleaseLayout()
+    local c = CompactRaidFrameContainer
+    if not c then return end
+    for e in pairs(held) do
+        pcall(c.RegisterEvent, c, e)
+        held[e] = nil
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -424,8 +479,22 @@ local function BuildPanel()
     MakeRadio(panel, "vertical", "TTB", "Top to bottom", 20, -190)
     MakeRadio(panel, "vertical", "BTT", "Bottom to top", 20, -218)
 
+    local hold = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    hold:SetPoint("TOPLEFT", 16, -258)
+    local holdText = hold:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    holdText:SetPoint("LEFT", hold, "RIGHT", 2, 0)
+    holdText:SetText("Keep the layout during combat")
+    local holdNote = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    holdNote:SetPoint("TOPLEFT", hold, "BOTTOMLEFT", 30, 0)
+    holdNote:SetWidth(540)
+    holdNote:SetJustifyH("LEFT")
+    holdNote:SetText("Pauses Blizzard's raid re-sorting while in combat, which would otherwise undo the direction "
+        .. "until combat ends. Players who join mid-fight appear after combat.")
+    hold:SetScript("OnClick", function(self) db.holdInCombat = self:GetChecked() and true or false end)
+    hold:SetScript("OnShow", function(self) self:SetChecked(db.holdInCombat) end)
+
     local hint = panel:CreateFontString(nil, "ARTWORK", "GameFontDisable")
-    hint:SetPoint("TOPLEFT", 16, -260)
+    hint:SetPoint("TOPLEFT", 16, -330)
     hint:SetText("Slash: /rfd ltr | rtl | ttb | btt | reset | status | dump | debug")
 
     panel:SetScript("OnShow", RefreshPanel)
@@ -509,6 +578,7 @@ ev:RegisterEvent("PLAYER_LOGIN")
 ev:RegisterEvent("PLAYER_ENTERING_WORLD")
 ev:RegisterEvent("GROUP_ROSTER_UPDATE")
 ev:RegisterEvent("PLAYER_REGEN_ENABLED")
+ev:RegisterEvent("PLAYER_REGEN_DISABLED")
 pcall(ev.RegisterEvent, ev, "EDIT_MODE_LAYOUTS_UPDATED")
 
 ev:SetScript("OnEvent", function(_, event, arg1)
@@ -522,7 +592,10 @@ ev:SetScript("OnEvent", function(_, event, arg1)
     elseif event == "PLAYER_LOGIN" then
         InstallHooks()
         Schedule()
+    elseif event == "PLAYER_REGEN_DISABLED" then
+        if db then HoldLayout() end
     elseif event == "PLAYER_REGEN_ENABLED" then
+        ReleaseLayout()
         if pendingAfterCombat then
             pendingAfterCombat = false
             Schedule()
